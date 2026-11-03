@@ -13,6 +13,7 @@ from psycopg_pool import PoolTimeout
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from services.api.app.routes.public import router
+from services.api.app.routes.compare import router as compare_router
 from services.common.database import DatabaseConnection, DatabasePool
 from services.common.settings import Settings, require_database_url
 
@@ -102,6 +103,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return error_response(request, 500, "internal_error", "Request could not be completed.")
 
     application.include_router(router)
+    application.include_router(compare_router)
     return application
 
 
