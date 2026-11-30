@@ -50,7 +50,7 @@ def cohort(connection: DatabaseConnection, role: RoleRef, synthetic: bool) -> Ro
     assert totals is not None
     total = totals["posting_count"]
     skill_rows = connection.execute(
-        f"""select sk.slug, sk.name, sk.category,
+        """select sk.slug, sk.name, sk.category,
         count(distinct js.job_id) as posting_count
         from vantage.job_skills js
         join vantage.skills sk on sk.id = js.skill_id

@@ -12,8 +12,8 @@ from psycopg.rows import dict_row
 from psycopg_pool import PoolTimeout
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from services.api.app.routes.public import router
 from services.api.app.routes.compare import router as compare_router
+from services.api.app.routes.public import router
 from services.common.database import DatabaseConnection, DatabasePool
 from services.common.settings import Settings, require_database_url
 
