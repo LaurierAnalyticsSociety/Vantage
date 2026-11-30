@@ -2,6 +2,7 @@ from fastapi import HTTPException
 
 from services.api.app.schemas.compare import (
     Comparison,
+    Dataset,
     ProvinceStat,
     RoleCohort,
     RoleRef,
@@ -93,7 +94,7 @@ def cohort(connection: DatabaseConnection, role: RoleRef, synthetic: bool) -> Ro
 
 
 def compare(
-    connection: DatabaseConnection, role_a: str, role_b: str, dataset: str
+    connection: DatabaseConnection, role_a: str, role_b: str, dataset: Dataset
 ) -> Comparison:
     if role_a == role_b:
         raise HTTPException(422, "Choose two different roles.")
