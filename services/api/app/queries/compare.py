@@ -1,3 +1,5 @@
+from typing import Any
+
 from fastapi import HTTPException
 
 from services.api.app.schemas.compare import (
@@ -12,20 +14,43 @@ from services.api.app.schemas.compare import (
 )
 from services.common.database import DatabaseConnection
 
-COHORT = """
-from vantage.jobs j
-join vantage.job_sources s on s.id = j.source_id
-join vantage.job_roles r on r.id = j.role_id
-where j.status = 'active' and s.is_synthetic = %s and r.slug = %s
-"""
 SALARY_REPORTED = (
     "(coalesce(btrim(j.salary_raw), '') <> '' "
     "or j.salary_min is not null or j.salary_max is not null)"
 )
 
+# One query returns every active posting for both roles, with its skills attached,
+# so all counts below are computed from the same snapshot.
+POSTINGS_SQL = f"""select r.slug as role_slug, j.id, j.source_id,
+nullif(btrim(j.province), '') as province,
+{SALARY_REPORTED} as salary_reported,
+j.first_seen_at, j.last_seen_at, j.posted_at,
+coalesce(
+    (select json_agg(json_build_object(
+        'slug', sk.slug, 'name', sk.name, 'category', sk.category))
+     from vantage.job_skills js
+     join vantage.skills sk on sk.id = js.skill_id
+     where js.job_id = j.id),
+    '[]'::json
+) as skills
+from vantage.jobs j
+join vantage.job_sources s on s.id = j.source_id
+join vantage.job_roles r on r.id = j.role_id
+where j.status = 'active' and s.is_synthetic = %s and r.slug in (%s, %s)"""
+
 
 def percent(count: int, denominator: int) -> float | None:
     return round(100 * count / denominator, 1) if denominator else None
+
+
+def earliest(values: list[Any]) -> Any:
+    present = [v for v in values if v is not None]
+    return min(present) if present else None
+
+
+def latest(values: list[Any]) -> Any:
+    present = [v for v in values if v is not None]
+    return max(present) if present else None
 
 
 def get_role(connection: DatabaseConnection, slug: str) -> RoleRef:
@@ -37,59 +62,40 @@ def get_role(connection: DatabaseConnection, slug: str) -> RoleRef:
     return RoleRef.model_validate(row)
 
 
-def cohort(connection: DatabaseConnection, role: RoleRef, synthetic: bool) -> RoleCohort:
-    params = (synthetic, role.slug)
-    totals = connection.execute(
-        f"""select count(distinct j.id) as posting_count,
-        count(distinct j.id) filter (where {SALARY_REPORTED}) as reported,
-        count(distinct j.source_id) as source_count,
-        min(j.first_seen_at) as first_seen_at, max(j.last_seen_at) as last_seen_at,
-        min(j.posted_at) as earliest_posted_at, max(j.posted_at) as latest_posted_at
-        {COHORT}""",
-        params,
-    ).fetchone()
-    assert totals is not None
-    total = totals["posting_count"]
-    skill_rows = connection.execute(
-        """select sk.slug, sk.name, sk.category,
-        count(distinct js.job_id) as posting_count
-        from vantage.job_skills js
-        join vantage.skills sk on sk.id = js.skill_id
-        join vantage.jobs j on j.id = js.job_id
-        join vantage.job_sources s on s.id = j.source_id
-        join vantage.job_roles r on r.id = j.role_id
-        where j.status = 'active' and s.is_synthetic = %s and r.slug = %s
-        group by sk.id, sk.slug, sk.name, sk.category
-        order by posting_count desc, sk.name""",
-        params,
-    ).fetchall()
-    province_rows = connection.execute(
-        f"""select nullif(btrim(j.province), '') as province,
-        count(distinct j.id) as posting_count
-        {COHORT}
-        group by 1 order by posting_count desc, province nulls last""",
-        params,
-    ).fetchall()
+def build_cohort(role: RoleRef, rows: list[dict[str, Any]]) -> RoleCohort:
+    total = len(rows)
+    reported = sum(1 for row in rows if row["salary_reported"])
+    skill_counts: dict[str, dict[str, Any]] = {}
+    province_counts: dict[str | None, int] = {}
+    for row in rows:
+        province_counts[row["province"]] = province_counts.get(row["province"], 0) + 1
+        seen: set[str] = set()
+        for skill in row["skills"]:
+            if skill["slug"] in seen:
+                continue
+            seen.add(skill["slug"])
+            entry = skill_counts.setdefault(skill["slug"], {**skill, "posting_count": 0})
+            entry["posting_count"] += 1
+    skills = sorted(skill_counts.values(), key=lambda s: (-s["posting_count"], s["name"]))
+    provinces = sorted(province_counts.items(), key=lambda p: (-p[1], p[0] is None, p[0] or ""))
     return RoleCohort(
         role=role,
         posting_count=total,
-        source_count=totals["source_count"],
-        skills=[
-            SkillStat(**row, percent=percent(row["posting_count"], total)) for row in skill_rows
-        ],
+        source_count=len({row["source_id"] for row in rows}),
+        skills=[SkillStat(**s, percent=percent(s["posting_count"], total)) for s in skills],
         provinces=[
-            ProvinceStat(**row, percent=percent(row["posting_count"], total))
-            for row in province_rows
+            ProvinceStat(province=name, posting_count=count, percent=percent(count, total))
+            for name, count in provinces
         ],
         salary=SalaryCoverage(
-            reported_count=totals["reported"],
-            missing_count=total - totals["reported"],
-            coverage_percent=percent(totals["reported"], total),
+            reported_count=reported,
+            missing_count=total - reported,
+            coverage_percent=percent(reported, total),
         ),
-        first_seen_at=totals["first_seen_at"],
-        last_seen_at=totals["last_seen_at"],
-        earliest_posted_at=totals["earliest_posted_at"],
-        latest_posted_at=totals["latest_posted_at"],
+        first_seen_at=earliest([row["first_seen_at"] for row in rows]),
+        last_seen_at=latest([row["last_seen_at"] for row in rows]),
+        earliest_posted_at=earliest([row["posted_at"] for row in rows]),
+        latest_posted_at=latest([row["posted_at"] for row in rows]),
     )
 
 
@@ -107,8 +113,9 @@ def compare(
         (synthetic,),
     ).fetchone()
     assert meta is not None
-    a = cohort(connection, ref_a, synthetic)
-    b = cohort(connection, ref_b, synthetic)
+    rows = connection.execute(POSTINGS_SQL, (synthetic, ref_a.slug, ref_b.slug)).fetchall()
+    a = build_cohort(ref_a, [row for row in rows if row["role_slug"] == ref_a.slug])
+    b = build_cohort(ref_b, [row for row in rows if row["role_slug"] == ref_b.slug])
     # Shared/unique use each role's COMPLETE skill set (no top-N truncation).
     by_a = {s.slug: s for s in a.skills}
     by_b = {s.slug: s for s in b.skills}
